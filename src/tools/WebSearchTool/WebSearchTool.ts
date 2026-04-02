@@ -26,6 +26,8 @@ import {
   renderToolUseMessage,
   renderToolUseProgressMessage,
 } from './UI.js'
+// --- local-agent-workflow: Tavily fallback for OpenRouter/non-Anthropic providers ---
+import { isTavilyAvailable, searchWithTavily, formatTavilyResults } from './tavilyFallback.js'
 
 const inputSchema = lazySchema(() =>
   z.strictObject({
@@ -405,6 +407,11 @@ export const WebSearchTool = buildTool({
       return true
     }
 
+    // --- local-agent-workflow: Enable when Tavily is available (OpenRouter, etc.) ---
+    if (isTavilyAvailable()) {
+      return true
+    }
+
     return false
   },
   get inputSchema(): InputSchema {
@@ -477,6 +484,31 @@ export const WebSearchTool = buildTool({
     if (isCodexResponsesWebSearchEnabled()) {
       return {
         data: await runCodexWebSearch(input, context.abortController.signal),
+      }
+    }
+
+    // --- local-agent-workflow: Tavily fallback for non-Anthropic providers ---
+    const provider = getAPIProvider()
+    if (provider === 'openai' && isTavilyAvailable() && !isCodexResponsesWebSearchEnabled()) {
+      const startTime = performance.now()
+      try {
+        const tavilyResult = await searchWithTavily(input.query, {
+          maxResults: 8,
+          includeDomains: input.allowed_domains,
+          excludeDomains: input.blocked_domains,
+        })
+        const endTime = performance.now()
+        const formatted = formatTavilyResults(tavilyResult)
+        return {
+          data: {
+            query: input.query,
+            results: formatted,
+            durationSeconds: (endTime - startTime) / 1000,
+          },
+        }
+      } catch (err) {
+        logError(err instanceof Error ? err : new Error(String(err)))
+        // Fall through to Anthropic web search as last resort
       }
     }
 

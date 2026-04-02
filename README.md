@@ -1,200 +1,242 @@
-# OpenClaude
+# Local Agent Workflow v3.1
 
-Use Claude Code with **any LLM** — not just Claude.
+A production-grade local agentic workflow built on **Claude Code's architecture** (via OpenClaude) with **OpenRouter** support for any model, a **GUI wizard** for easy setup, and **project folder** safety features.
 
-OpenClaude is a fork of the [Claude Code source leak](https://gitlawb.com/node/repos/z6MkgKkb/instructkr-claude-code) (exposed via npm source maps on March 31, 2026). We added an OpenAI-compatible provider shim so you can plug in GPT-4o, DeepSeek, Gemini, Llama, Mistral, or any model that speaks the OpenAI chat completions API. It now also supports the ChatGPT Codex backend for `codexplan` and `codexspark`, and local inference via [Atomic Chat](https://atomic.chat/) on Apple Silicon.
+## What's New in v3.1 (Permission & Launch Fixes)
 
-All of Claude Code's tools work — bash, file read/write/edit, grep, glob, agents, tasks, MCP — just powered by whatever model you choose.
+v3.1 fixes the critical issues from v3.0 where the agent session could not write files:
 
----
+| Issue | v3.0 (broken) | v3.1 (fixed) |
+|---|---|---|
+| **Launch mode** | `--print -p <prompt>` (one-shot, non-interactive) | Interactive mode with positional prompt arg |
+| **Permissions** | Default mode — blocked all writes, edits, bash, web | `--dangerously-skip-permissions` auto-approves all |
+| **Permission fallback** | Only CLAUDE.md (not enforceable) | `.claude/settings.local.json` with allow rules |
+| **Windows spawn** | `shell: true` → DEP0190 deprecation warning | `shell: false` — direct node.exe invocation |
+| **Entrypoint** | Not set | `CLAUDE_CODE_ENTRYPOINT=local-agent` (trusted launcher) |
 
-## Start Here
+### Root Cause Analysis
 
-If you are new to terminals or just want the easiest path, start with the beginner guides:
+Claude Code's permission system requires **interactive user approval** for every tool call (FileWrite, FileEdit, Bash, WebSearch, etc.) in the default permission mode. The CLAUDE.md file only provides *instructions* to the LLM — it does **not** configure the actual permission system.
 
-- [Non-Technical Setup](docs/non-technical-setup.md)
-- [Windows Quick Start](docs/quick-start-windows.md)
-- [macOS / Linux Quick Start](docs/quick-start-mac-linux.md)
+In v3.0, the `--print -p` flags ran OpenClaude in one-shot mode, which:
+1. Made it non-interactive (no TUI to approve permissions)
+2. Set `shouldAvoidPermissionPrompts = true` → all tools denied
+3. The agent could only read files but never write/edit/execute anything
 
-If you want source builds, Bun workflows, profile launchers, or full provider examples, use:
+### How v3.1 Fixes It
 
-- [Advanced Setup](docs/advanced-setup.md)
+1. **`--dangerously-skip-permissions` flag**: Sets `permissionMode = 'bypassPermissions'` which auto-allows ALL tool calls at step 2a of the permission chain (see `src/utils/permissions/permissions.ts:1268-1281`)
+2. **`.claude/settings.local.json`**: Writes explicit `permissions.allow` rules for every tool as a belt-and-suspenders fallback
+3. **`CLAUDE_CODE_ENTRYPOINT=local-agent`**: Bypasses the sandbox-only safety check for `--dangerously-skip-permissions` (see `setup.ts:421`)
+4. **Interactive mode**: Removes `--print` so the TUI renders properly and can handle any edge cases that bypass mode doesn't cover
 
----
+## Architecture
 
-## Beginner Install
-
-For most users, install the npm package:
-
-```bash
-npm install -g @gitlawb/openclaude
+```
+┌─────────────────────────────────────────────────────────┐
+│  Launcher Wizard (interactive CLI)                       │
+│  ─ Project folder selection                              │
+│  ─ Model selection (orchestrator + worker)               │
+│  ─ Internet toggle (Tavily web search)                   │
+│  ─ Backup creation                                       │
+│  ─ CLAUDE.md injection (permissions + context)           │
+│  ─ .claude/settings.local.json (permission allow rules)  │
+├─────────────────────────────────────────────────────────┤
+│  OpenClaude Core (Claude Code architecture)              │
+│  ─ Full tool system: Bash, FileRead/Write/Edit,          │
+│    Glob, Grep, Agent, Tasks, Todo, WebSearch, MCP        │
+│  ─ Sub-agent orchestration (AgentTool)                   │
+│  ─ Adversarial verification agent                        │
+│  ─ Task queue with dependency resolution                 │
+│  ─ Context compaction (/compact)                         │
+│  ─ Streaming, permission system, memory                  │
+├─────────────────────────────────────────────────────────┤
+│  OpenAI Shim (openaiShim.ts)                             │
+│  ─ Translates Anthropic SDK ↔ OpenAI Chat Completions   │
+│  ─ Works with OpenRouter, DeepSeek, Ollama, etc.         │
+├─────────────────────────────────────────────────────────┤
+│  OpenRouter / Any OpenAI-compatible API                  │
+│  ─ 200+ models available                                 │
+│  ─ Sonnet as orchestrator, Haiku as worker (default)     │
+└─────────────────────────────────────────────────────────┘
 ```
 
-The package name is `@gitlawb/openclaude`, but the command you run is:
+## Quick Start
+
+### Prerequisites
+
+- **Node.js** >= 20.0.0
+- **Bun** (for building OpenClaude core) — `npm install -g bun`
+- **OpenRouter API key** — get one at [openrouter.ai/keys](https://openrouter.ai/keys)
+- **Tavily API key** (optional, for web search) — get one at [tavily.com](https://tavily.com)
+
+### Setup
 
 ```bash
-openclaude
+# 1. Install dependencies
+bun install
+
+# 2. Build the OpenClaude core
+bun run build
+
+# 3. Create your .env file
+cp .env.example .env
+# Edit .env with your API keys:
+#   OPENROUTER_API_KEY=sk-or-v1-...
+#   TAVILY_API_KEY=tvly-...  (optional)
+
+# 4. Launch the wizard
+npx tsx launch.ts
+# or
+bun run launch
 ```
 
-If you install via npm and later see `ripgrep not found`, install ripgrep system-wide and confirm `rg --version` works in the same terminal before starting OpenClaude.
+### What the Wizard Does
 
----
+1. **Project folder** — asks where your files live
+2. **Prompt file** — optionally loads a prompt.txt with your task
+3. **Orchestrator model** — the main brain (default: Claude Sonnet 4.6)
+4. **Worker model** — for sub-agents (default: Claude Haiku 4.5)
+5. **File extensions** — which files agents can touch
+6. **Internet toggle** — enable/disable web search (requires Tavily key)
+7. **Backup** — creates a timestamped copy of your project folder
+8. Writes a `CLAUDE.md` with permissions + context into your project
+9. Writes `.claude/settings.local.json` with tool allow rules
+10. Launches OpenClaude with `--dangerously-skip-permissions` in interactive mode
 
-## Fastest Setup
+### Direct Launch (skip wizard)
 
-### Windows PowerShell
-
-```powershell
-npm install -g @gitlawb/openclaude
-
-$env:CLAUDE_CODE_USE_OPENAI="1"
-$env:OPENAI_API_KEY="sk-your-key-here"
-$env:OPENAI_MODEL="gpt-4o"
-
-openclaude
-```
-
-### macOS / Linux
+If you want to launch OpenClaude directly with environment variables:
 
 ```bash
-npm install -g @gitlawb/openclaude
-
+# Set env vars
 export CLAUDE_CODE_USE_OPENAI=1
-export OPENAI_API_KEY=sk-your-key-here
-export OPENAI_MODEL=gpt-4o
+export OPENAI_BASE_URL=https://openrouter.ai/api/v1
+export OPENAI_API_KEY=sk-or-v1-your-key
+export OPENAI_MODEL=anthropic/claude-sonnet-4.6
+export ANTHROPIC_SMALL_FAST_MODEL=anthropic/claude-haiku-4.5
+export CLAUDE_CODE_ENTRYPOINT=local-agent
 
-openclaude
+# Optional: Tavily web search
+export TAVILY_API_KEY=tvly-your-key
+export AGENT_ENABLE_WEB_SEARCH=1
+
+# Launch with permission bypass
+cd /path/to/your/project
+node /path/to/local-agent-workflow_v3_1/dist/cli.mjs --dangerously-skip-permissions
 ```
 
-That is enough to start with OpenAI.
+## Model Recommendations
 
----
+| Role | Recommended | Cost | Notes |
+|---|---|---|---|
+| Orchestrator | `anthropic/claude-sonnet-4.6` | $3/$15/M | Best tool use + reasoning |
+| Worker | `anthropic/claude-haiku-4.5` | $0.8/$4/M | Fast, cheap, good tool use |
+| Simple tasks | `qwen/qwen3-235b-a22b` | $0.13/$0.6/M | Budget option for bulk work |
 
-## Choose Your Guide
+## Internet Capabilities
 
-### Beginner
+When enabled via the wizard (or `AGENT_ENABLE_WEB_SEARCH=1`), the WebSearch tool
+uses **Tavily API** as a fallback when running through OpenRouter. This is because
+Anthropic's server-side `web_search_20250305` tool only works with their first-party
+API, not through OpenRouter's proxy.
 
-- Want the easiest setup with copy-paste steps: [Non-Technical Setup](docs/non-technical-setup.md)
-- On Windows: [Windows Quick Start](docs/quick-start-windows.md)
-- On macOS or Linux: [macOS / Linux Quick Start](docs/quick-start-mac-linux.md)
+The Tavily fallback provides:
+- Real-time web search results
+- Direct answers when available
+- Source URLs for citation
+- Domain filtering support
 
-### Advanced
+## Permission System Deep Dive
 
-- Want source builds, Bun, local profiles, runtime checks, or more provider choices: [Advanced Setup](docs/advanced-setup.md)
+Claude Code's permission system is a multi-layer chain (see `src/utils/permissions/permissions.ts`):
 
----
+1. **Deny rules** (highest priority) — explicit tool/content denials
+2. **Ask rules** — require interactive confirmation
+3. **Safety checks** — protect .git/, .claude/, shell configs (bypass-immune)
+4. **Mode check** — `bypassPermissions` mode auto-allows at this step
+5. **Allow rules** — from settings.json
+6. **Default** — prompt user (requires interactive TUI)
 
-## Common Beginner Choices
+Our approach uses **two layers** to ensure tools work:
 
-### OpenAI
+- **Primary**: `--dangerously-skip-permissions` → `bypassPermissions` mode → step 4 auto-allows
+- **Fallback**: `.claude/settings.local.json` with `permissions.allow` rules → step 5 allows
 
-Best default if you already have an OpenAI API key.
-
-### Ollama
-
-Best if you want to run models locally on your own machine.
-
-### Codex
-
-Best if you already use the Codex CLI or ChatGPT Codex backend.
-
-### Atomic Chat
-
-Best if you want local inference on Apple Silicon with Atomic Chat. See [Advanced Setup](docs/advanced-setup.md).
-
----
-
-## What Works
-
-- **All tools**: Bash, FileRead, FileWrite, FileEdit, Glob, Grep, WebFetch, WebSearch, Agent, MCP, LSP, NotebookEdit, Tasks
-- **Streaming**: Real-time token streaming
-- **Tool calling**: Multi-step tool chains (the model calls tools, gets results, continues)
-- **Images**: Base64 and URL images passed to vision models
-- **Slash commands**: /commit, /review, /compact, /diff, /doctor, etc.
-- **Sub-agents**: AgentTool spawns sub-agents using the same provider
-- **Memory**: Persistent memory system
-
-## What's Different
-
-- **No thinking mode**: Anthropic's extended thinking is disabled (OpenAI models use different reasoning)
-- **No prompt caching**: Anthropic-specific cache headers are skipped
-- **No beta features**: Anthropic-specific beta headers are ignored
-- **Token limits**: Defaults to 32K max output — some models may cap lower, which is handled gracefully
-
----
-
-## How It Works
-
-The shim (`src/services/api/openaiShim.ts`) sits between Claude Code and the LLM API:
+## Files Changed from OpenClaude Base
 
 ```
-Claude Code Tool System
-        |
-        v
-  Anthropic SDK interface (duck-typed)
-        |
-        v
-  openaiShim.ts  <-- translates formats
-        |
-        v
-  OpenAI Chat Completions API
-        |
-        v
-  Any compatible model
+NEW FILES:
+  src/launcher/main.ts       — Entry point: .env → wizard → backup → CLAUDE.md → settings → launch
+  src/launcher/wizard.ts     — Interactive 7-step configuration wizard
+  src/launcher/backup.ts     — Timestamped project folder backup
+  src/launcher/models.ts     — OpenRouter model registry (3 tiers, 15 models)
+  src/launcher/colors.ts     — ANSI terminal color helpers
+  src/launcher/costTracker.ts — Token usage + cost estimation
+  src/tools/WebSearchTool/tavilyFallback.ts — Tavily web search for OpenRouter
+  launch.ts                  — Top-level launch script
+  .env / .env.example        — API key configuration
+  prompt.txt                 — Example task prompt
+
+MODIFIED FILES:
+  src/tools/WebSearchTool/WebSearchTool.ts — Added Tavily fallback path
+  package.json               — Added launcher scripts + tsx dependency
+  README.md                  — This file
 ```
 
-It translates:
-- Anthropic message blocks → OpenAI messages
-- Anthropic tool_use/tool_result → OpenAI function calls
-- OpenAI SSE streaming → Anthropic stream events
-- Anthropic system prompt arrays → OpenAI system messages
-
-The rest of Claude Code doesn't know it's talking to a different model.
-
----
-
-## Model Quality Notes
-
-Not all models are equal at agentic tool use. Here's a rough guide:
-
-| Model | Tool Calling | Code Quality | Speed |
-|-------|-------------|-------------|-------|
-| GPT-4o | Excellent | Excellent | Fast |
-| DeepSeek-V3 | Great | Great | Fast |
-| Gemini 2.0 Flash | Great | Good | Very Fast |
-| Llama 3.3 70B | Good | Good | Medium |
-| Mistral Large | Good | Good | Fast |
-| GPT-4o-mini | Good | Good | Very Fast |
-| Qwen 2.5 72B | Good | Good | Medium |
-| Smaller models (<7B) | Limited | Limited | Very Fast |
-
-For best results, use models with strong function/tool calling support.
-
----
-
-## Files Changed from Original
+## Project Structure
 
 ```
-src/services/api/openaiShim.ts   — NEW: OpenAI-compatible API shim (724 lines)
-src/services/api/client.ts       — Routes to shim when CLAUDE_CODE_USE_OPENAI=1
-src/utils/model/providers.ts     — Added 'openai' provider type
-src/utils/model/configs.ts       — Added openai model mappings
-src/utils/model/model.ts         — Respects OPENAI_MODEL for defaults
-src/utils/auth.ts                — Recognizes OpenAI as valid 3P provider
+local-agent-workflow_v3_1/
+├── .env                          # Your API keys (gitignored)
+├── .env.example                  # Template
+├── launch.ts                     # Entry point — run this
+├── prompt.txt                    # Example task prompt
+├── README.md
+├── package.json
+├── src/
+│   ├── launcher/                 # NEW — wizard + backup + models
+│   │   ├── main.ts               # v3.1: --dangerously-skip-permissions + settings.json
+│   │   ├── wizard.ts
+│   │   ├── backup.ts
+│   │   ├── models.ts
+│   │   ├── colors.ts
+│   │   └── costTracker.ts
+│   ├── tools/                    # OpenClaude tool system
+│   │   ├── AgentTool/            # Sub-agent orchestration
+│   │   ├── BashTool/
+│   │   ├── FileEditTool/
+│   │   ├── FileReadTool/
+│   │   ├── FileWriteTool/
+│   │   ├── GlobTool/
+│   │   ├── GrepTool/
+│   │   ├── TaskCreateTool/       # Production task queue
+│   │   ├── TaskGetTool/
+│   │   ├── TaskUpdateTool/
+│   │   ├── TodoWriteTool/        # Progress tracking
+│   │   ├── WebSearchTool/        # + Tavily fallback
+│   │   ├── WebFetchTool/
+│   │   └── ...
+│   ├── services/api/
+│   │   ├── openaiShim.ts         # Anthropic ↔ OpenAI translation
+│   │   └── client.ts
+│   └── ...                       # Full Claude Code architecture
+├── bin/openclaude                # CLI binary
+├── scripts/                      # Build + provider scripts
+└── dist/                         # Built output (after bun run build)
 ```
 
-6 files changed. 786 lines added. Zero dependencies added.
+## Version History
 
----
-
-## Origin
-
-This is a fork of [instructkr/claude-code](https://gitlawb.com/node/repos/z6MkgKkb/instructkr-claude-code), which mirrored the Claude Code source snapshot that became publicly accessible through an npm source map exposure on March 31, 2026.
-
-The original Claude Code source is the property of Anthropic. This repository is not affiliated with or endorsed by Anthropic.
-
----
+- **v3.1** — Permission & launch fixes (this version)
+  - Fixed: `--print -p` → interactive mode with `--dangerously-skip-permissions`
+  - Fixed: Windows DEP0190 deprecation warning
+  - Added: `.claude/settings.local.json` with allow rules
+  - Added: `CLAUDE_CODE_ENTRYPOINT=local-agent` env var
+- **v3.0** — Initial release (OpenClaude base + launcher wizard + Tavily fallback)
+- **v2.3** — Custom orchestrator (deprecated — buggy task queue, weak verification)
 
 ## License
 
-This repository is provided for educational and research purposes. The original source code is subject to Anthropic's terms. The OpenAI shim additions are public domain.
+OpenClaude core: See OpenClaude's license (educational/research purposes).
+Launcher additions: MIT.
